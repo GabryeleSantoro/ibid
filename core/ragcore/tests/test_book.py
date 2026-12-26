@@ -12,9 +12,11 @@ from ragcore.api.errors import ApiError
 from ragcore.api.routes import books
 from ragcore.book import to_latex
 
+PNG = b"\x89PNG\r\n\x1a\n"
 
-def _chapter(markdown: str) -> str:
-    latex = to_latex("Libro", [("Capitolo", markdown)], "it")
+
+def _chapter(markdown: str, folder: Path = Path("/nonexistent")) -> str:
+    latex, _ = to_latex("Libro", [("Capitolo", markdown, folder)], "it")
     return latex.split(r"\chapter{Capitolo}", 1)[1].split(r"\end{document}", 1)[0]
 
 
@@ -118,11 +120,44 @@ def test_lists_tables_quotes_code_and_links() -> None:
 
 
 def test_chapters_keep_their_order_and_language() -> None:
-    latex = to_latex("Dispense", [("Secondo", "b"), ("Primo", "a")], "it")
+    folder = Path("/nonexistent")
+    latex, _ = to_latex("Dispense", [("Secondo", "b", folder), ("Primo", "a", folder)], "it")
     assert latex.index(r"\chapter{Secondo}") < latex.index(r"\chapter{Primo}")
     assert "italian]{babel}" in latex
     assert r"\title{Dispense}" in latex
-    assert "english]{babel}" in to_latex("T", [("C", "x")], None)
+    assert "english]{babel}" in to_latex("T", [("C", "x", folder)], None)[0]
+
+
+def test_images_next_to_the_chapter_are_included(tmp_path) -> None:
+    (tmp_path / "images").mkdir()
+    image = tmp_path / "images" / "a #1.PNG"
+    image.write_bytes(PNG)
+    markdown = (
+        "![Uno & due](images/a%20%231.PNG)\n\ntesto ![](images/a%20%231.PNG) fine\n\n"
+        "## T ![alt](images/a%20%231.PNG)"
+    )
+    latex, images = to_latex("L", [("C", markdown, tmp_path)], None)
+    assert images == {image.resolve(): "images/1.png"}
+    assert latex.count("{images/1.png}") == 2  # not in the heading
+    assert latex.count(r"\begin{figure}[H]") == 1
+    assert r"\caption{Uno \& due}" in latex
+
+
+def test_unusable_images_stay_alt_text(tmp_path) -> None:
+    folder = tmp_path / "chapters"
+    folder.mkdir()
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(PNG)
+    (folder / "link.png").symlink_to(secret)
+    (folder / "fake.png").write_text("not a png")
+    long = "a" * 5000 + ".png"
+    for src in (
+        "../secret.png", str(secret), "link.png", "fake.png", "gone.png", "a%00.png", long,
+        "https://e.it/a.png",
+    ):
+        body = _chapter(f"![alt]({src})", folder)
+        assert "includegraphics" not in body, src
+        assert r"\emph{alt}" in body, src
 
 
 @pytest.fixture
@@ -164,6 +199,18 @@ def test_book_writes_tex_and_pdf_in_the_chosen_order(client, fake_engine) -> Non
     first, second = (latex.index(rf"\chapter{{{t}}}") for t in titles)
     assert first < second
     assert fake_engine == [tex]
+
+
+def test_book_copies_its_images_next_to_the_tex(client, fake_engine, tmp_path) -> None:
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    (folder / "pic.png").write_bytes(PNG)
+    (folder / "withpic.md").write_text("# Con figura\n\n![Didascalia](pic.png)\n")
+    client.post("/sources", json={"path": str(folder), "include_globs": ["**/*.md"]})
+    items = client.get("/documents", params={"ext": ".md"}).json()["items"]
+    doc = next(d for d in items if d["path"].endswith("withpic.md"))
+    result = client.post("/books", json={"title": "x", "document_ids": [doc["id"]]}).json()
+    assert (Path(result["tex_path"]).parent / "images" / "1.png").read_bytes() == PNG
 
 
 def test_book_rejects_documents_that_are_not_markdown(client, fake_engine, tmp_path) -> None:

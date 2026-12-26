@@ -3,12 +3,16 @@
 Text is always escaped; only math passes through raw, because the converted
 chapters already write formulas in LaTeX. Math that could read or write files,
 or redefine commands, is printed as code instead: the Markdown may come from a
-model that read untrusted slides.
+model that read untrusted slides. For the same reason an image is included only
+when it sits in its chapter's own folder; any other keeps just its alt text.
 """
 
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
+from urllib.parse import unquote
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
@@ -56,6 +60,9 @@ _UNSAFE_MATH = re.compile(
 _DISPLAY_ENV = re.compile(r"\\begin\{(?:equation|align|gather|multline|flalign|eqnarray)\*?\}")
 # Raw HTML is never passed on; models only use it for sub/superscripts.
 _HTML = {"<sub>": r"\textsubscript{", "<sup>": r"\textsuperscript{"}
+# What XeTeX can include, by signature: one file that is not what its name says
+# (a WebP saved as .png) would fail the whole book.
+_IMAGE_TYPES = {b"\x89PNG\r\n\x1a\n": ".png", b"\xff\xd8\xff": ".jpg", b"%PDF-": ".pdf"}
 _HEADINGS = ("section", "subsection", "subsubsection", "paragraph", "subparagraph")
 
 _BLOCKS = {
@@ -79,6 +86,8 @@ _PREAMBLE = r"""\documentclass[11pt,a4paper,oneside,openany]{book}
 \usepackage{microtype}
 \usepackage{array,longtable,booktabs}
 \usepackage{enumitem}
+\usepackage[export]{adjustbox}
+\usepackage{float}
 \usepackage[hidelinks]{hyperref}
 \pagestyle{plain}
 \DeclareMathOperator*{\argmax}{arg\,max}
@@ -125,6 +134,46 @@ def _link(href: str) -> str:
     return rf"\href{{{url}}}{{"
 
 
+def _image_file(src: str, folder: Path) -> tuple[Path, str] | None:
+    """The image `src` names and its extension, if it is inside `folder` (symlinks followed)."""
+    path = folder / unquote(src)
+    if not os.path.isfile(path):  # unlike Path.is_file, False for any malformed path
+        return None
+    path = path.resolve()
+    if not path.is_relative_to(folder.resolve()):
+        return None
+    try:
+        with path.open("rb") as file:
+            head = file.read(8)
+    except OSError:
+        return None
+    ext = next((ext for magic, ext in _IMAGE_TYPES.items() if head.startswith(magic)), None)
+    return (path, ext) if ext else None
+
+
+def _find_images(tokens: list[Token], folder: Path, images: dict[Path, str]) -> None:
+    """Name each usable image's copy in `images` and on its token (`meta["file"]`)."""
+    for token in tokens:
+        for child in token.children or []:
+            if child.type == "image" and (
+                found := _image_file(str(child.attrs.get("src", "")), folder)
+            ):
+                # Numbered names: the original may hold characters LaTeX chokes on.
+                path, ext = found
+                name = f"images/{len(images) + 1}{ext}"
+                child.meta["file"] = images.setdefault(path, name)
+
+
+def _graphic(file: str) -> str:
+    return rf"\includegraphics[max width=\linewidth,max height=0.45\textheight]{{{file}}}"
+
+
+def _figure(image: Token) -> str:
+    caption = f"\\caption{{{escape(image.content)}}}\n" if image.content.strip() else ""
+    graphic = _graphic(image.meta["file"])
+    return f"\\begin{{figure}}[H]\n\\centering\n{graphic}\n{caption}\\end{{figure}}"
+
+
 def _inline(children: list[Token] | None, heading: bool = False) -> str:
     out: list[str] = []
     opened = 0  # <sub>/<sup> still open: an unclosed tag must not unbalance braces
@@ -159,8 +208,10 @@ def _inline(children: list[Token] | None, heading: bool = False) -> str:
         elif kind == "link_open":
             out.append(_link(str(token.attrs.get("href", ""))))
         elif kind == "image":
-            # ponytail: alt text only; include the file when chapters start carrying images.
-            out.append(rf"\emph{{{escape(token.content)}}}")
+            if "file" in token.meta and not heading:  # headings also feed the contents page
+                out.append(_graphic(token.meta["file"]))
+            else:
+                out.append(rf"\emph{{{escape(token.content)}}}")
         elif kind == "math_inline":
             math = _math(token.content, display=False)
             # PDF bookmarks can't hold unicode-math glyphs: give them the source text.
@@ -222,7 +273,11 @@ def _blocks(tokens: list[Token], offset: int) -> str:
             i = end + 1
             continue
         if kind == "inline":
-            out.append(_inline(token.children))
+            children = token.children or []
+            if len(children) == 1 and "file" in children[0].meta:
+                out.append(_figure(children[0]))
+            else:
+                out.append(_inline(children))
         elif kind == "paragraph_close":
             out.append("\n" if token.hidden else "\n\n")
         elif kind == "ordered_list_open":
@@ -240,12 +295,13 @@ def _blocks(tokens: list[Token], offset: int) -> str:
     return "".join(out)
 
 
-def _chapter(title: str, markdown: str) -> str:
+def _chapter(title: str, markdown: str, folder: Path, images: dict[Path, str]) -> str:
     # \[ … \] right under a line of text would continue that paragraph, where
     # CommonMark reads "\[" as a plain "[": give it the blank lines a block needs.
     markdown = re.sub(r"(?m)^([ \t]*\\\[)", r"\n\1", markdown)
     markdown = re.sub(r"(?m)(\\\][ \t]*)$", r"\1\n", markdown)
     tokens = _MD.parse(markdown)
+    _find_images(tokens, folder, images)
     # The chapter heading is the document title; a leading H1 would repeat it.
     if tokens and tokens[0].type == "heading_open" and tokens[0].tag == "h1":
         tokens = tokens[3:]
@@ -253,9 +309,16 @@ def _chapter(title: str, markdown: str) -> str:
     return f"\\chapter{{{escape(title)}}}\n\n" + _blocks(tokens, 0 if more_h1 else 1)
 
 
-def to_latex(title: str, chapters: list[tuple[str, str]], language: str | None) -> str:
-    """`chapters` are (title, markdown) pairs, in book order."""
+def to_latex(
+    title: str, chapters: list[tuple[str, str, Path]], language: str | None
+) -> tuple[str, dict[Path, str]]:
+    """`chapters` are (title, markdown, folder of the Markdown file), in book order.
+
+    Also returns the images used: source file → path the LaTeX expects, relative to it.
+    """
+    images: dict[Path, str] = {}
     preamble = _PREAMBLE.replace("<<babel>>", _BABEL.get(language or "", "english")).replace(
         "<<title>>", escape(title)
     )
-    return preamble + "".join(_chapter(name, text) for name, text in chapters) + "\\end{document}\n"
+    body = "".join(_chapter(name, text, folder, images) for name, text, folder in chapters)
+    return preamble + body + "\\end{document}\n", images

@@ -109,7 +109,7 @@ async def _compile(tectonic: Path, tex: Path) -> bool:
 
 @router.post("", response_model=BookResult)
 async def create_book(payload: BookRequest, store: StoreDep, config: ConfigDep) -> BookResult:
-    chapters: list[tuple[str, str]] = []
+    chapters: list[tuple[str, str, Path]] = []
     languages: Counter[str] = Counter()
     for doc_id in payload.document_ids:
         document = store.documents.get(doc_id)
@@ -125,7 +125,7 @@ async def create_book(payload: BookRequest, store: StoreDep, config: ConfigDep) 
             raise api_error(
                 404, "book_source_missing", f"{document.path} is missing", title=document.title
             ) from None
-        chapters.append((document.title, text))
+        chapters.append((document.title, text, Path(document.path).parent))
         if document.lang:
             languages[document.lang] += 1
 
@@ -134,7 +134,11 @@ async def create_book(payload: BookRequest, store: StoreDep, config: ConfigDep) 
     folder.mkdir(parents=True, exist_ok=True)
     tex = folder / f"{folder.name}.tex"
     language = languages.most_common(1)[0][0] if languages else None
-    tex.write_text(to_latex(title, chapters, language), encoding="utf-8")
+    latex, images = to_latex(title, chapters, language)
+    tex.write_text(latex, encoding="utf-8")
+    (folder / "images").mkdir(exist_ok=True)
+    for source, name in images.items():
+        shutil.copyfile(source, folder / name)
 
     had_errors = await _compile(await _tectonic(config.data_dir), tex)
     pdf = tex.with_suffix(".pdf")
